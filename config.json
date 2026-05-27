@@ -1,0 +1,10 @@
+{
+  "base_url": "https://books.toscrape.com/catalogue/page-{}.html",
+  "delay": 1.0,
+  "db_file": "books.db",
+  "log_level": "INFO",
+  "start_page": 1,
+  "end_page": 3,
+  "log_file": "logs/scraper.log",
+  "csv_file": "books_export.csv"
+}
