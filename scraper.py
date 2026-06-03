@@ -7,6 +7,34 @@ import sys
 import os
 import sqlite3
 import csv
+import random
+from requests import Session
+from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
+
+# Список разных браузеров для маскировки
+USER_AGENTS = [
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (X11; Linux x86_64; rv:109.0) Gecko/20100101 Firefox/115.0",
+]
+
+# Имитируем обычный браузер Chrome
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36",
+    "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+}
+
+# чистим цену от спецсимволов
+def parse_price_safe(raw_price):
+    """Превращает '£ 51. 77' в 51.77"""
+    try:
+        cleaned = raw_price.strip('Â£$€₽').replace(" ", "")
+        return float(cleaned)
+    except ValueError:
+        logger.warning(f"⚠️ Не удалось распарсить цену: {raw_price}")
+        return 0.0
+
 
 # 1. Загрузка настроек (делаем это в функции, чтобы избежать ошибок при отсутствии файла)
 def load_config():
@@ -32,11 +60,32 @@ logging.basicConfig(
     level=CONFIG.get("log_level", "INFO"),  # безопасный фоллбэк
     format="%(asctime)s [%(levelname)s] %(message)s",
     handlers=[
-        logging.FileHandler(log_file, encoding="utf-8"),
-        logging.StreamHandler(sys.stdout)
+        logging.FileHandler(log_file, encoding="utf-8"),  # ← 1. Пишет в файл
+        logging.StreamHandler(sys.stdout)                 # ← 2. Пишет в консоль
     ]
 )
 logger = logging.getLogger(__name__)
+
+# функция повторных запросов 
+@retry(
+    stop=stop_after_attempt(3),  # Остановиться после 3 попыток
+    wait=wait_exponential(multiplier=1, min=2, max=8),  # Ждать 2с, 4с, 8с
+    retry=retry_if_exception_type(requests.exceptions.RequestException)  # Повторять только при сетевых ошибках
+)
+def fetch_with_retry(url):
+    logger.info(f"🔄 Делаю запрос к {url}")
+    
+    session = Session()
+    
+    # Выбираем случайный User-Agent (это оставляем, так как оно тут уместно)
+    current_headers = HEADERS.copy()
+    current_headers["User-Agent"] = random.choice(USER_AGENTS)
+    
+    response = session.get(url, headers=current_headers, timeout=10)
+    response.raise_for_status()
+    
+    logger.info(f"✅ Успешно загрузил {url}")
+    return response.text
 
 #инициализация базы даных создание таблицы в базе данных
 def init_db():
@@ -81,15 +130,15 @@ def show_stats():
 def parse_page(url, conn=None):
     logger.info(f"🌐 Начинаем парсинг: {url}")
     
+    # 1. Скачиваем HTML через нашу новую функцию
+    html = fetch_with_retry(url)
+    if not html:
+        logger.error(f"❌ Не удалось загрузить {url}")
+        return     
+    
     try:
-        # А. Скачиваем страницу (как браузер)
-        response = requests.get(url, timeout=10)
-        response.raise_for_status() # Если ошибка (404, 500) — упадем сюда
-        
-        logger.info(f"✅ Страница загружена (код {response.status_code})")
-        
         # Б. Превращаем HTML-текст в объект BeautifulSoup
-        soup = BeautifulSoup(response.text, 'html.parser')
+        soup = BeautifulSoup(html, 'html.parser')
         
         # В. Ищем все книги на странице
         # Фишка: все книги на этом сайте лежат в тегах <article class="product_pod">
@@ -106,7 +155,11 @@ def parse_page(url, conn=None):
             title = book.h3.a['title']
             
             # 2. Цена (лежит в теге p с классом price_color)
-            price = book.find('p', class_='price_color').text
+            # 1. Достаем сырой текст
+            raw_price = book.find('p', class_='price_color').text
+
+            # 2. Пропускаем его через нашу функцию очистки
+            price = parse_price_safe(raw_price)
             
             # Формируем полную ссылку на книгу (относительный путь → абсолютный)
             relative_url = book.h3.a['href']
@@ -126,12 +179,15 @@ def parse_page(url, conn=None):
                 saved_count += 1
         
         logger.info(f"💾 Сохранено в БД: {saved_count} книг")
-        time.sleep(CONFIG["delay"]) # Уважение к серверу
+        # Случайная пауза от 2.0 до 5.0 секунд
+        delay = random.uniform(2.0, 5.0)
+        logger.info(f"😴 Отдыхаем {delay:.2f} сек перед следующей страницей...")
+        time.sleep(delay)
 
     except requests.exceptions.RequestException as e:
-        logger.error(f"❌ Ошибка сети: {e}")
-    except Exception as e:
-        logger.error(f"❌ Ошибка парсинга: {e}")
+        logger.exception(f"❌ Ошибка сети: {e}")
+        delay = random.uniform(2.0, 5.0)
+        time.sleep(delay)
 
 def export_to_csv():
     logger.info(f"📤 Начинаем экспорт в {CONFIG['csv_file']}...")
